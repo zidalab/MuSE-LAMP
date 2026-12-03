@@ -12,6 +12,23 @@
 !/4C_workCode_debug.py
 !/botsort_reid.yaml
 
+# Reviewer analysis scripts. Generated images and workbooks stay local.
+!/ReviewersResponse/
+!/ReviewersResponse/vote_question/
+!/ReviewersResponse/vote_question/compare_track_votes.py
+!/ReviewersResponse/vote_question/segment_track_crops.py
+!/ReviewersResponse/vote_question/reviewer_segmentation.py
+!/ReviewersResponse/vote_question/track_vote_workbook.py
+!/ReviewersResponse/channel_size_question/
+!/ReviewersResponse/channel_size_question/measure_channel_droplets.py
+!/ReviewersResponse/channel_size_question/channel_size_workbook.py
+!/ReviewersResponse/channel_size_question/channel_size_media.py
+!/ReviewersResponse/lod_question/
+!/ReviewersResponse/lod_question/run_lod.py
+!/ReviewersResponse/lod_question/lod_segmentation.py
+!/ReviewersResponse/lod_question/lod_voting.py
+!/ReviewersResponse/lod_question/lod_report.py
+
 # Model training and dataset conversion.
 !/train_ConvNeXtV2-B_cls.py
 !/train_seg_yolo.py

@@ -77,9 +77,13 @@ CLASS_NAME_MAP = {
 SCALE_BAR = 1.72  # um/px
 D_CR = 170  # Critical diameter
 CROP_SIZE = 128
-MAX_SAVE_PER_ID = 5
+MAX_SAVE_PER_ID = 5  # 每条轨迹收满这么多次有效分类后才参与统计
 MIN_CIRCULARITY = 0.8
-MIN_MASK_AREA = 1000  # px²，小于此面积的 mask 直接跳过
+MIN_PROJECTED_DIAMETER_UM = 48.7
+MAX_PROJECTED_DIAMETER_UM = 238.2
+# 按等面积圆把投影直径（µm）换算为轮廓面积（px²），两个端点均纳入。
+MIN_MASK_AREA = math.pi * (MIN_PROJECTED_DIAMETER_UM / (2 * SCALE_BAR)) ** 2
+MAX_MASK_AREA = math.pi * (MAX_PROJECTED_DIAMETER_UM / (2 * SCALE_BAR)) ** 2
 RUNTIME_DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 CLASSIFICATION_BATCH_SIZE = 32
 CLASSIFICATION_CONFIDENCE_THRESHOLD = 0.7
@@ -786,16 +790,13 @@ def draw_channel_overlay(image, channel_layout):
     return overlay
 
 
-def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_counter, track_id_info, track_id_pending,
-                   track_id_last_seen, wh=CROP_SIZE, label=None, classifier=None, channel_layout=None):
-    """
-    裁剪、锐化并分类液滴，同时分配流道 ID。
-    channel_save_dirs: dict {channel_id: save_dir_path}
-    """
+def extract_droplet_candidates(frame_count, results, image, track_id_counter, track_id_last_seen,
+                               wh=CROP_SIZE, channel_layout=None):
+    """更新已见轨迹的帧号，跳过计数已满的 ID，按检测顺序返回合格液滴的锐化 BGR 裁图。"""
     img_height, img_width = image.shape[:2]
 
     if results[0].masks is None or results[0].boxes.id is None:
-        return
+        return []
 
     masks = results[0].masks.data.to(torch.uint8).cpu().numpy()
     boxes = results[0].boxes.xyxy.cpu().numpy()
@@ -835,16 +836,11 @@ def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_coun
         perimeter = cv2.arcLength(largest_contour, True)
         area = cv2.contourArea(largest_contour)
 
-        if area < MIN_MASK_AREA:
+        if not (MIN_MASK_AREA <= area <= MAX_MASK_AREA):
             continue
 
         circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
         if circularity < MIN_CIRCULARITY:
-            continue
-
-        area_um2 = area * SCALE_BAR * SCALE_BAR
-        d_eq = 2 * np.sqrt(area_um2 / np.pi)
-        if d_eq > 180:
             continue
 
         final_crop = np.full_like(image_roi, 255)
@@ -863,10 +859,16 @@ def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_coun
             "channel_id": channel_id,
         })
 
-    if not candidates:
-        return
+    return candidates
 
-    if not classifier:
+
+def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_counter, track_id_info, track_id_pending,
+                   track_id_last_seen, wh=CROP_SIZE, label=None, classifier=None, channel_layout=None):
+    """裁剪、锐化并分类液滴，同时分配流道 ID。"""
+    candidates = extract_droplet_candidates(
+        frame_count, results, image, track_id_counter, track_id_last_seen, wh=wh, channel_layout=channel_layout
+    )
+    if not candidates or not classifier:
         return
 
     predictions = predict_droplet_classes(
@@ -877,14 +879,11 @@ def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_coun
 
     for item, prediction in zip(candidates, predictions):
         class_id, confidence = prediction
-        if confidence <= CLASSIFICATION_CONFIDENCE_THRESHOLD:
+        if class_id not in (0, 1) or not (confidence > CLASSIFICATION_CONFIDENCE_THRESHOLD):
             continue
 
         track_id = item["track_id"]
-        if track_id not in track_id_counter:
-            track_id_counter[track_id] = 0
-
-        if track_id_counter[track_id] >= MAX_SAVE_PER_ID:
+        if track_id in track_id_info:
             continue
 
         pending = track_id_pending[track_id]
@@ -893,7 +892,7 @@ def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_coun
         pending['confidences'].append(confidence)
         pending['channel_ids'].append(item["channel_id"])
         pending['crops'].append((item["crop"], class_id, confidence, item["channel_id"]))
-        track_id_counter[track_id] += 1
+        track_id_counter[track_id] = len(pending['classes'])
 
         if track_id_counter[track_id] == MAX_SAVE_PER_ID:
             track_id_info[track_id]['classes'].extend(pending['classes'])
@@ -923,15 +922,6 @@ def apply_clahe(frame, clahe=None):
     return clahe.apply(gray)
 
 
-def calculate_bounds(df):
-    if df.empty or 'area' not in df.columns:
-        return 0, 0
-    Q1 = df['area'].quantile(0.25)
-    Q3 = df['area'].quantile(0.75)
-    IQR = Q3 - Q1
-    return Q1 - 1.5 * IQR, Q3 + 1.5 * IQR
-
-
 def build_quantification_result(df, root_dir, label):
     """
     2. 修改为单靶标二分类统计逻辑
@@ -941,9 +931,7 @@ def build_quantification_result(df, root_dir, label):
     if df.empty:
         return None
 
-    # 异常面积过滤
-    lower, upper = calculate_bounds(df)
-    filtered_df = df[(df['area'] >= lower) & (df['area'] <= upper)]
+    filtered_df = df[df['area'].between(MIN_MASK_AREA, MAX_MASK_AREA)]
 
     # 分类面积列表 (0: Negative, 1: Positive)
     class_areas = {
@@ -986,6 +974,8 @@ def build_quantification_result(df, root_dir, label):
 
 
 def build_channel_summary(tracking_df):
+    if not tracking_df.empty:
+        tracking_df = tracking_df[tracking_df["area"].between(MIN_MASK_AREA, MAX_MASK_AREA)]
     rows = []
     for channel_id in range(1, CHANNEL_COUNT + 1):
         channel_df = tracking_df[tracking_df["channel_id"] == channel_id]
@@ -1395,40 +1385,13 @@ def process_video(video_path, output_path, channel_save_dirs, model, classifier,
             out.release()
         cleanup_runtime_memory()
 
-    # Flush pending droplets that never reached MAX_SAVE_PER_ID (e.g. fast-moving droplets)
-    for track_id, pending in track_id_pending.items():
-        if not pending['classes']:
-            continue
-        if track_id_info[track_id]['classes']:
-            continue  # already committed at exactly MAX_SAVE_PER_ID
-        track_id_info[track_id]['classes'].extend(pending['classes'])
-        track_id_info[track_id]['areas'].extend(pending['areas'])
-        track_id_info[track_id]['confidences'].extend(pending['confidences'])
-        track_id_info[track_id]['channel_ids'].extend(pending['channel_ids'])
-        if SAVE_DEBUG_CROPS:
-            for save_idx, (crop_img, cls, conf, ch_id) in enumerate(pending['crops']):
-                ch_dir = channel_save_dirs.get(ch_id, next(iter(channel_save_dirs.values())))
-                save_path = os.path.join(
-                    ch_dir,
-                    f"{track_id}_{save_idx}_cls{cls}_conf{conf:.3f}.png"
-                )
-                cv2.imwrite(save_path, crop_img)
-
-    # --- 3. 汇总逻辑 ---
+    # 仅汇总已收满有效票的轨迹，视频结束时仍在 pending 中的轨迹不参与判定。
     tracking_data = []
     for track_id, info in track_id_info.items():
-        if not info['classes']:
+        classes = info['classes']
+        if len(classes) != MAX_SAVE_PER_ID:
             continue
-
-        # 简单的多数投票
-        class_counts = defaultdict(int)
-        for c in info['classes']:
-            class_counts[c] += 1
-
-        # 找出出现次数最多的类别
-        pos_votes = class_counts[1]
-        neg_votes = class_counts[0]
-        dominant_class = 1 if pos_votes >= neg_votes else 0
+        dominant_class = int(classes.count(1) > len(classes) // 2)
 
         avg_area = np.mean(info['areas'])
         channel_ids = info.get('channel_ids', [])
