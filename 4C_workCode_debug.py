@@ -17,6 +17,8 @@ import timm
 import torch
 from ultralytics import YOLO
 
+from units.quantification import MAX_PROJECTED_DIAMETER_UM, projected_area_px2
+
 
 # -----------------------------------------------------------------------------
 # User configuration
@@ -73,6 +75,7 @@ CLASS_NAME_MAP = {
 }
 
 SCALE_BAR = 1.72
+MAX_MASK_AREA = projected_area_px2(MAX_PROJECTED_DIAMETER_UM, SCALE_BAR)
 CROP_SIZE = 128
 MIN_CIRCULARITY = 0.75
 RUNTIME_DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -962,13 +965,10 @@ def crop_and_classify_frame(frame, results, classifier, crop_dir, video_name, fr
         largest_contour = max(contours, key=cv2.contourArea)
         perimeter = cv2.arcLength(largest_contour, True)
         area = cv2.contourArea(largest_contour)
+        if not 0 < area <= MAX_MASK_AREA:
+            continue
         circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
         if circularity < MIN_CIRCULARITY:
-            continue
-
-        area_um2 = area * SCALE_BAR * SCALE_BAR
-        d_eq = 2 * np.sqrt(area_um2 / np.pi)
-        if d_eq > 180:
             continue
 
         final_crop = np.full_like(image_roi, 255)

@@ -2,9 +2,7 @@
 Video Tracking and Droplet Analysis Pipeline (Binary Classification Version)
 针对单靶标二分类 (0=Negative, 1=Positive)
 
-液滴半径计算参数(需要确认):SCALE_BAR、
-                        quantification.py里的area_um2 * 40 * 1e-9中的40指的是通道高度
-                        D_CR(代码会根据液滴直径是否大于 D_CR 自动切换计算体积的公式。如果这个阈值设置不准，会导致临界大小的液滴体积计算出现跳变。）
+SCALE_BAR 为图像标尺（µm/px）。液滴体积按拟合直径计算，低于拟合区间时使用观测直径。
 """
 
 import os
@@ -23,6 +21,14 @@ from collections import defaultdict
 from ultralytics import YOLO
 from tqdm import tqdm
 import timm
+
+from units.quantification import (
+    MAX_PROJECTED_DIAMETER_UM,
+    MIN_FITTED_DIAMETER_UM,
+    calculate_volume,
+    get_concentration,
+    projected_area_px2,
+)
 
 # -----------------------------------------------------------------------------
 # User Configuration (在此处修改路径和参数)
@@ -45,28 +51,6 @@ TRACKER_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 # End of Configuration
 # -----------------------------------------------------------------------------
 
-# 尝试导入计算模块
-try:
-    # 如果失败，尝试从 units 包导入 (兼容旧结构)
-    from units.quantification import calculate_volume, get_concentration
-
-    print("Success: Loaded quantification module from units package.")
-except ImportError:
-    # 如果都失败了，打印红色警告！
-    print("\n" + "!" * 50)
-    print("ERROR: Could not import 'quantification.py'.")
-    print("Calculations will return 0. Please check file structure.")
-    print("!" * 50 + "\n")
-
-
-    # 占位函数 (依然返回0，但你已经看到了警告)
-    def calculate_volume(area, scale, d_cr):
-        return 0.0
-
-
-    def get_concentration(pos, neg):
-        return 0.0
-
 # 1. 修改类别映射 (二分类)
 CLASS_NAME_MAP = {
     '0': 'negative',
@@ -75,15 +59,12 @@ CLASS_NAME_MAP = {
 
 # Global constants
 SCALE_BAR = 1.72  # um/px
-D_CR = 170  # Critical diameter
 CROP_SIZE = 128
 MAX_SAVE_PER_ID = 5  # 每条轨迹收满这么多次有效分类后才参与统计
 MIN_CIRCULARITY = 0.8
-MIN_PROJECTED_DIAMETER_UM = 48.7
-MAX_PROJECTED_DIAMETER_UM = 238.2
-# 按等面积圆把投影直径（µm）换算为轮廓面积（px²），两个端点均纳入。
-MIN_MASK_AREA = math.pi * (MIN_PROJECTED_DIAMETER_UM / (2 * SCALE_BAR)) ** 2
-MAX_MASK_AREA = math.pi * (MAX_PROJECTED_DIAMETER_UM / (2 * SCALE_BAR)) ** 2
+MAX_MASK_AREA = projected_area_px2(MAX_PROJECTED_DIAMETER_UM, SCALE_BAR)
+# 仅供独立投票复核按原范围提取候选图。主流程不设粒径下限。
+MIN_MASK_AREA = projected_area_px2(MIN_FITTED_DIAMETER_UM, SCALE_BAR)
 RUNTIME_DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 CLASSIFICATION_BATCH_SIZE = 32
 CLASSIFICATION_CONFIDENCE_THRESHOLD = 0.7
@@ -791,7 +772,7 @@ def draw_channel_overlay(image, channel_layout):
 
 
 def extract_droplet_candidates(frame_count, results, image, track_id_counter, track_id_last_seen,
-                               wh=CROP_SIZE, channel_layout=None):
+                               wh=CROP_SIZE, channel_layout=None, *, min_mask_area=MIN_MASK_AREA):
     """更新已见轨迹的帧号，跳过计数已满的 ID，按检测顺序返回合格液滴的锐化 BGR 裁图。"""
     img_height, img_width = image.shape[:2]
 
@@ -836,7 +817,7 @@ def extract_droplet_candidates(frame_count, results, image, track_id_counter, tr
         perimeter = cv2.arcLength(largest_contour, True)
         area = cv2.contourArea(largest_contour)
 
-        if not (MIN_MASK_AREA <= area <= MAX_MASK_AREA):
+        if not 0 < area <= MAX_MASK_AREA or area < min_mask_area:
             continue
 
         circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
@@ -866,7 +847,8 @@ def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_coun
                    track_id_last_seen, wh=CROP_SIZE, label=None, classifier=None, channel_layout=None):
     """裁剪、锐化并分类液滴，同时分配流道 ID。"""
     candidates = extract_droplet_candidates(
-        frame_count, results, image, track_id_counter, track_id_last_seen, wh=wh, channel_layout=channel_layout
+        frame_count, results, image, track_id_counter, track_id_last_seen,
+        wh=wh, channel_layout=channel_layout, min_mask_area=0
     )
     if not candidates or not classifier:
         return
@@ -931,7 +913,7 @@ def build_quantification_result(df, root_dir, label):
     if df.empty:
         return None
 
-    filtered_df = df[df['area'].between(MIN_MASK_AREA, MAX_MASK_AREA)]
+    filtered_df = df[df['area'].between(0, MAX_MASK_AREA, inclusive="right")]
 
     # 分类面积列表 (0: Negative, 1: Positive)
     class_areas = {
@@ -941,7 +923,7 @@ def build_quantification_result(df, root_dir, label):
 
     # 计算体积
     class_volumes = {
-        cls: [calculate_volume(area, SCALE_BAR, D_CR) for area in areas]
+        cls: [calculate_volume(area, SCALE_BAR) for area in areas]
         for cls, areas in class_areas.items()
     }
 
@@ -975,7 +957,7 @@ def build_quantification_result(df, root_dir, label):
 
 def build_channel_summary(tracking_df):
     if not tracking_df.empty:
-        tracking_df = tracking_df[tracking_df["area"].between(MIN_MASK_AREA, MAX_MASK_AREA)]
+        tracking_df = tracking_df[tracking_df["area"].between(0, MAX_MASK_AREA, inclusive="right")]
     rows = []
     for channel_id in range(1, CHANNEL_COUNT + 1):
         channel_df = tracking_df[tracking_df["channel_id"] == channel_id]

@@ -8,9 +8,16 @@ This module provides functions for:
 """
 
 import math
-import pandas as pd
-import openpyxl as op
 import time
+
+MIN_FITTED_DIAMETER_UM = 48.7
+MAX_PROJECTED_DIAMETER_UM = 238.2
+
+
+def projected_area_px2(diameter_um, scale_bar):
+    """Area of the equivalent projected circle in pixels squared."""
+    return math.pi * (diameter_um / 2) ** 2 / scale_bar**2
+
 
 def func(pos_volumes, neg_volumes, concentration):
     """
@@ -114,40 +121,31 @@ def get_concentration(pos_volumes, neg_volumes):
     return concentration
 
 
-def calculate_volume(area_px, scale_bar, critical_diameter):
+def calculate_volume(area_px, scale_bar):
+    """Return volume in µL from projected area (px²) and scale (µm/px).
+
+    Use the observed diameter below the fit range and the fitted diameter
+    throughout the calibrated interval, including both endpoints.
     """
-    Calculate droplet volume from area measurement.
+    if not 0 < area_px <= projected_area_px2(MAX_PROJECTED_DIAMETER_UM, scale_bar):
+        raise ValueError("Projected area must be positive and within the diameter limit.")
 
-    Args:
-        area_px (float): Droplet area in pixels
-        scale_bar (float): Micrometers per pixel conversion factor
-        critical_diameter (float): Threshold diameter for volume calculation mode
-
-    Returns:
-        float: Calculated volume (μL)
-    """
-    area_um2 = area_px * (scale_bar ** 2)
-    d_eq = math.sqrt(4 * area_um2 / math.pi)  # equivalent circle diameter (μm)
-
-    if d_eq > critical_diameter:
-        # Disk-shaped droplet confined by chip walls (height = 62 μm)
-        # volume (μm³) × 1e-9 → μL
-        return area_um2 * 62 * 1e-9
-    else:
-        # Polynomial fit: true 3-D diameter D (μm) from equivalent 2-D diameter d_eq
-        D = (3.085817e-06 * d_eq ** 3
-             - 2.368324e-03 * d_eq ** 2
-             + 1.070568e+00 * d_eq)
-        # Sphere volume (μm³) × 1e-9 → μL
-        return (4 / 3) * math.pi * (D / 2) ** 3 * 1e-9
+    d_eq = 2 * math.sqrt(area_px / math.pi) * scale_bar
+    diameter = d_eq
+    if area_px >= projected_area_px2(MIN_FITTED_DIAMETER_UM, scale_bar):
+        diameter = (3.085817e-06 * d_eq ** 3
+                    - 2.368324e-03 * d_eq ** 2
+                    + 1.070568e+00 * d_eq)
+    return math.pi * diameter**3 / 6 * 1e-9
 
 
 def main():
     """Simulate BINARY droplet quantification process."""
+    import openpyxl as op
+
     # Simulation parameters
     NUM_DROPLETS = 5000
     SCALE_BAR = 1.72
-    D_CR = 170
     SAVE_PATH = "simulated_quantification_binary.xlsx"
 
     # Generate simulated droplet areas
@@ -159,8 +157,10 @@ def main():
     classes = np.random.choice([0, 1], size=NUM_DROPLETS, p=[0.7, 0.3])
 
     # 2. 分别计算体积
-    vols_neg = [calculate_volume(a, SCALE_BAR, D_CR) for a, c in zip(areas, classes) if c == 0]
-    vols_pos = [calculate_volume(a, SCALE_BAR, D_CR) for a, c in zip(areas, classes) if c == 1]
+    max_area = projected_area_px2(MAX_PROJECTED_DIAMETER_UM, SCALE_BAR)
+    valid = (areas > 0) & (areas <= max_area)
+    vols_neg = [calculate_volume(a, SCALE_BAR) for a in areas[valid & (classes == 0)]]
+    vols_pos = [calculate_volume(a, SCALE_BAR) for a in areas[valid & (classes == 1)]]
 
     # Calculate statistics
     N_total = len(vols_neg) + len(vols_pos)
