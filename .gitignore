@@ -37,6 +37,7 @@
 # Droplet volume and concentration calculations.
 !/units/
 !/units/quantification.py
+!/units/track_statistics.py
 
 # Example video for testing (stored using Git LFS).
 !/Sample/

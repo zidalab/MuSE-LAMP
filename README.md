@@ -41,6 +41,36 @@ python 4C_workCode.py
 
 Results include droplet tracking records and per-channel concentration summaries.
 
+### Droplet size and concentration
+
+Use the original video's pixel calibration in µm/px. The main pipeline uses
+1.72 µm/px by default and the four-channel reviewer videos use 1.472 µm/px.
+Resized contours are mapped back to source pixels. The main, LOD and agreement
+pipelines average five accepted areas per track. The size-distribution analysis
+uses the median accepted area in the assigned channel.
+
+For representative area `A` in px² and scale `s`, the projected diameter
+is `d = 2s√(A/π)` in µm. Volume is `πD³/6 × 10⁻⁹` µL, using the
+equivalent sphere diameter `D` defined in [quantification.py](units/quantification.py).
+
+| Projected diameter | Volume estimate | Eligible for concentration |
+| --- | --- | --- |
+| 0 < d < 48.7 µm | D = d | Yes |
+| 48.7 ≤ d ≤ 238.2 µm | Calibrated cubic | Yes |
+| d > 238.2 µm | Same cubic, extrapolated | No |
+
+The threshold applies to each droplet after combining frames. Tracking results
+retain `projected_diameter_um`, `volume_ul` and `is_extrapolated`. The
+concentration summary keeps `N_total`, positive and negative counts, positive
+rate, `avg_radius_eq(um)` and `volume_for_concentration(uL)` restricted to
+eligible droplets. `N_all` and `volume_all(uL)` include extrapolations.
+`N_extrapolated` and `volume_extrapolated(uL)` report that subset separately.
+Concentration stays blank for channels with no eligible droplets or only
+eligible positives. The extrapolated volumes are outside the calibrated range.
+
+Old segmentation caches may already exclude large droplets. Reprocessing the
+source video is necessary to recover observations missing from those caches.
+
 The default configuration uses `Sample/SAMPLE.mp4` and the included trained weights. For your own experiments, update the video paths and experiment-specific parameters in `4C_workCode.py`.
 
 Only three local weight files referenced by the code are included:

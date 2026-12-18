@@ -11,12 +11,43 @@ import math
 import time
 
 MIN_FITTED_DIAMETER_UM = 48.7
+# Upper limit for concentration and the calibrated fit, not for measuring size.
 MAX_PROJECTED_DIAMETER_UM = 238.2
+
+
+def image_geometry(source_shape, processed_shape):
+    """Return the valid image bounds and x/y factors back to source pixels after pad_frame."""
+    h, w = source_shape
+    ph, pw = processed_shape
+    if h <= ph and w <= pw:
+        left, top = (pw - w) // 2, (ph - h) // 2
+        return (left, top, left + w, top + h), (1.0, 1.0)
+    return (0, 0, pw, ph), (w / pw, h / ph)
 
 
 def projected_area_px2(diameter_um, scale_bar):
     """Area of the equivalent projected circle in pixels squared."""
     return math.pi * (diameter_um / 2) ** 2 / scale_bar**2
+
+
+def _validate_measurement(area_px, scale_bar):
+    if not math.isfinite(area_px) or area_px <= 0:
+        raise ValueError("Projected area must be finite and positive.")
+    if not math.isfinite(scale_bar) or scale_bar <= 0:
+        raise ValueError("Pixel scale must be finite and positive.")
+
+
+def projected_diameter_um(area_px, scale_bar):
+    """Equivalent circular diameter from the droplet's representative area."""
+    _validate_measurement(area_px, scale_bar)
+    return 2 * math.sqrt(area_px / math.pi) * scale_bar
+
+
+def is_extrapolated(area_px, scale_bar):
+    """Exclude extrapolated volumes from concentration, including its counts."""
+    _validate_measurement(area_px, scale_bar)
+    # Compare areas directly so a round trip through sqrt cannot reject the endpoint.
+    return area_px > projected_area_px2(MAX_PROJECTED_DIAMETER_UM, scale_bar)
 
 
 def func(pos_volumes, neg_volumes, concentration):
@@ -124,13 +155,11 @@ def get_concentration(pos_volumes, neg_volumes):
 def calculate_volume(area_px, scale_bar):
     """Return volume in µL from projected area (px²) and scale (µm/px).
 
-    Use the observed diameter below the fit range and the fitted diameter
-    throughout the calibrated interval, including both endpoints.
+    Use the observed diameter below 48.7 µm. Continue the same cubic above
+    238.2 µm for volume statistics only. Check is_extrapolated before using
+    a droplet in concentration estimates.
     """
-    if not 0 < area_px <= projected_area_px2(MAX_PROJECTED_DIAMETER_UM, scale_bar):
-        raise ValueError("Projected area must be positive and within the diameter limit.")
-
-    d_eq = 2 * math.sqrt(area_px / math.pi) * scale_bar
+    d_eq = projected_diameter_um(area_px, scale_bar)
     diameter = d_eq
     if area_px >= projected_area_px2(MIN_FITTED_DIAMETER_UM, scale_bar):
         diameter = (3.085817e-06 * d_eq ** 3
@@ -156,11 +185,11 @@ def main():
     print("Generating binary simulation data...")
     classes = np.random.choice([0, 1], size=NUM_DROPLETS, p=[0.7, 0.3])
 
-    # 2. 分别计算体积
-    max_area = projected_area_px2(MAX_PROJECTED_DIAMETER_UM, SCALE_BAR)
-    valid = (areas > 0) & (areas <= max_area)
-    vols_neg = [calculate_volume(a, SCALE_BAR) for a in areas[valid & (classes == 0)]]
-    vols_pos = [calculate_volume(a, SCALE_BAR) for a in areas[valid & (classes == 1)]]
+    # 全部液滴估算体积，仅非外推液滴参与浓度计算。
+    volumes = np.array([calculate_volume(a, SCALE_BAR) for a in areas])
+    extrapolated = np.array([is_extrapolated(a, SCALE_BAR) for a in areas])
+    vols_neg = volumes[~extrapolated & (classes == 0)].tolist()
+    vols_pos = volumes[~extrapolated & (classes == 1)].tolist()
 
     # Calculate statistics
     N_total = len(vols_neg) + len(vols_pos)
@@ -183,7 +212,11 @@ def main():
     sheet.append(["Concentration (copies/μL)", concentration])
     sheet.append(["Positive Droplets", len(vols_pos)])
     sheet.append(["Negative Droplets", len(vols_neg)])
-    sheet.append(["Total Droplets", N_total])
+    sheet.append(["Droplets for concentration", N_total])
+    sheet.append(["Total Droplets", len(volumes)])
+    sheet.append(["Extrapolated droplets", int(extrapolated.sum())])
+    sheet.append(["Total volume (µL)", math.fsum(volumes)])
+    sheet.append(["Extrapolated volume (µL)", math.fsum(volumes[extrapolated])])
     workbook.save(SAVE_PATH)
     print(f"Simulation saved to {SAVE_PATH}")
 

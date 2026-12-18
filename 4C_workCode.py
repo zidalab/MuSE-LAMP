@@ -2,7 +2,7 @@
 Video Tracking and Droplet Analysis Pipeline (Binary Classification Version)
 针对单靶标二分类 (0=Negative, 1=Positive)
 
-SCALE_BAR 为图像标尺（µm/px）。液滴体积按拟合直径计算，低于拟合区间时使用观测直径。
+SCALE_BAR 为图像标尺（µm/px）。超出拟合上限的液滴保留外推体积，仅在计算浓度时排除。
 """
 
 import os
@@ -22,12 +22,9 @@ from ultralytics import YOLO
 from tqdm import tqdm
 import timm
 
-from units.quantification import (
-    MAX_PROJECTED_DIAMETER_UM,
-    MIN_FITTED_DIAMETER_UM,
-    calculate_volume,
-    get_concentration,
-    projected_area_px2,
+from units.quantification import MIN_FITTED_DIAMETER_UM, get_concentration, image_geometry, projected_area_px2
+from units.track_statistics import (
+    VOLUME_SUMMARY_COLUMNS, channel_summary, measure_tracks, split_volume_statistics,
 )
 
 # -----------------------------------------------------------------------------
@@ -58,12 +55,11 @@ CLASS_NAME_MAP = {
 }
 
 # Global constants
-SCALE_BAR = 1.72  # um/px
+SCALE_BAR = 1.72  # 原视频 µm/px
 CROP_SIZE = 128
 MAX_SAVE_PER_ID = 5  # 每条轨迹收满这么多次有效分类后才参与统计
 MIN_CIRCULARITY = 0.8
-MAX_MASK_AREA = projected_area_px2(MAX_PROJECTED_DIAMETER_UM, SCALE_BAR)
-# 仅供独立投票复核按原范围提取候选图。主流程不设粒径下限。
+# 仅供独立投票复核使用。主流程不设粒径下限，浓度上限按整滴代表面积判定。
 MIN_MASK_AREA = projected_area_px2(MIN_FITTED_DIAMETER_UM, SCALE_BAR)
 RUNTIME_DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 CLASSIFICATION_BATCH_SIZE = 32
@@ -772,7 +768,8 @@ def draw_channel_overlay(image, channel_layout):
 
 
 def extract_droplet_candidates(frame_count, results, image, track_id_counter, track_id_last_seen,
-                               wh=CROP_SIZE, channel_layout=None, *, min_mask_area=MIN_MASK_AREA):
+                               wh=CROP_SIZE, channel_layout=None, *, min_mask_area=MIN_MASK_AREA,
+                               pixel_ratio=(1.0, 1.0)):
     """更新已见轨迹的帧号，跳过计数已满的 ID，按检测顺序返回合格液滴的锐化 BGR 裁图。"""
     img_height, img_width = image.shape[:2]
 
@@ -814,10 +811,12 @@ def extract_droplet_candidates(frame_count, results, image, track_id_counter, tr
             continue
 
         largest_contour = max(contours, key=cv2.contourArea)
+        if pixel_ratio != (1.0, 1.0):
+            largest_contour = largest_contour.astype(np.float32) * np.asarray(pixel_ratio, dtype=np.float32)
         perimeter = cv2.arcLength(largest_contour, True)
         area = cv2.contourArea(largest_contour)
 
-        if not 0 < area <= MAX_MASK_AREA or area < min_mask_area:
+        if not math.isfinite(area) or area <= 0 or area < min_mask_area:
             continue
 
         circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
@@ -844,11 +843,12 @@ def extract_droplet_candidates(frame_count, results, image, track_id_counter, tr
 
 
 def crop_with_mask(frame_count, results, image, channel_save_dirs, track_id_counter, track_id_info, track_id_pending,
-                   track_id_last_seen, wh=CROP_SIZE, label=None, classifier=None, channel_layout=None):
+                   track_id_last_seen, wh=CROP_SIZE, label=None, classifier=None, channel_layout=None,
+                   pixel_ratio=(1.0, 1.0)):
     """裁剪、锐化并分类液滴，同时分配流道 ID。"""
     candidates = extract_droplet_candidates(
         frame_count, results, image, track_id_counter, track_id_last_seen,
-        wh=wh, channel_layout=channel_layout, min_mask_area=0
+        wh=wh, channel_layout=channel_layout, min_mask_area=0, pixel_ratio=pixel_ratio
     )
     if not candidates or not classifier:
         return
@@ -905,77 +905,40 @@ def apply_clahe(frame, clahe=None):
 
 
 def build_quantification_result(df, root_dir, label):
-    """
-    2. 修改为单靶标二分类统计逻辑
-    """
-    save_path = os.path.join(root_dir, f"{label}_consolidated_results.xlsx")
-
     if df.empty:
         return None
-
-    filtered_df = df[df['area'].between(0, MAX_MASK_AREA, inclusive="right")]
-
-    # 分类面积列表 (0: Negative, 1: Positive)
-    class_areas = {
-        0: filtered_df[filtered_df['class'] == 0]['area'].tolist(),
-        1: filtered_df[filtered_df['class'] == 1]['area'].tolist()
-    }
-
-    # 计算体积
-    class_volumes = {
-        cls: [calculate_volume(area, SCALE_BAR) for area in areas]
-        for cls, areas in class_areas.items()
-    }
-
-    total_droplets = sum(len(v) for v in class_volumes.values())
-
-    if total_droplets == 0:
+    eligible, stats = split_volume_statistics(df, SCALE_BAR)
+    if not stats["N_all"]:
         return None
 
-    # 计算平均物理参数
-    avg_volume = sum(sum(vols) for vols in class_volumes.values()) / total_droplets
-    avg_radius = ((3 * avg_volume * 1E9) / (4 * math.pi)) ** (1 / 3)
-
-    # --- 核心修改：直接计算单靶标浓度 ---
-    pos_vols = class_volumes[1] # 阳性液滴体积列表
-    neg_vols = class_volumes[0] # 阴性液滴体积列表
-
-    concentration = get_concentration(pos_vols, neg_vols)
-
-    results = {
-        'file_path': save_path,
-        'Concentration(copies/uL)': concentration, # 单一浓度
-        'N_positive': len(pos_vols),
-        'N_negative': len(neg_vols),
-        'N_total': total_droplets,
-        'Positive_Rate': len(pos_vols) / total_droplets if total_droplets > 0 else 0,
-        'avg_radius_eq(um)': avg_radius
+    pos_vols = eligible.loc[eligible["class"] == 1, "volume_ul"].tolist()
+    neg_vols = eligible.loc[eligible["class"] == 0, "volume_ul"].tolist()
+    n = len(eligible)
+    # 按排除外推液滴后的数据判断边界，避免把无有效滴或全阳性误报为零。
+    if not n:
+        concentration, status = None, "无有效液滴"
+    elif not neg_vols:
+        concentration, status = None, "全阳性（饱和）"
+    elif not pos_vols:
+        concentration, status = 0.0, "全阴性"
+    else:
+        concentration, status = get_concentration(pos_vols, neg_vols), "可估计"
+    avg_volume = stats["volume_for_concentration(uL)"] / n if n else np.nan
+    return {
+        "file_path": os.path.join(root_dir, f"{label}_consolidated_results.xlsx"),
+        "Concentration(copies/uL)": concentration,
+        "N_positive": len(pos_vols),
+        "N_negative": len(neg_vols),
+        "N_total": n,
+        "Positive_Rate": len(pos_vols) / n if n else np.nan,
+        "avg_radius_eq(um)": ((3 * avg_volume * 1E9) / (4 * math.pi)) ** (1 / 3),
+        "Concentration_Status": status,
+        **stats,
     }
-
-    return results
 
 
 def build_channel_summary(tracking_df):
-    if not tracking_df.empty:
-        tracking_df = tracking_df[tracking_df["area"].between(0, MAX_MASK_AREA, inclusive="right")]
-    rows = []
-    for channel_id in range(1, CHANNEL_COUNT + 1):
-        channel_df = tracking_df[tracking_df["channel_id"] == channel_id]
-        negative_count = int((channel_df["class"] == 0).sum()) if not channel_df.empty else 0
-        positive_count = int((channel_df["class"] == 1).sum()) if not channel_df.empty else 0
-        total_count = positive_count + negative_count
-        avg_confidence = float(channel_df["avg_confidence"].mean()) if total_count > 0 else np.nan
-        avg_area = float(channel_df["area"].mean()) if total_count > 0 else np.nan
-        rows.append({
-            "channel_id": channel_id,
-            "N_positive": positive_count,
-            "N_negative": negative_count,
-            "N_total": total_count,
-            "Positive_Rate": positive_count / total_count if total_count > 0 else np.nan,
-            "avg_confidence": avg_confidence,
-            "avg_area": avg_area,
-        })
-    return pd.DataFrame(rows)
+    return channel_summary(tracking_df, SCALE_BAR, CHANNEL_COUNT, "avg_confidence")
 
 
 def sample_channel_layout_indices(total_frames):
@@ -1322,7 +1285,9 @@ def process_video(video_path, output_path, channel_save_dirs, model, classifier,
             if not success:
                 break
 
+            source_shape = frame.shape[:2]
             frame = pad_frame(frame)
+            _, pixel_ratio = image_geometry(source_shape, frame.shape[:2])
 
             clahe_frame = apply_clahe(frame, clahe=clahe)
             clahe_rgb = cv2.cvtColor(clahe_frame, cv2.COLOR_GRAY2RGB)
@@ -1339,7 +1304,8 @@ def process_video(video_path, output_path, channel_save_dirs, model, classifier,
             crop_with_mask(
                 frame_count, results, frame, channel_save_dirs, track_id_counter, track_id_info,
                 track_id_pending, track_id_last_seen,
-                wh=CROP_SIZE, label=label, classifier=classifier, channel_layout=channel_layout
+                wh=CROP_SIZE, label=label, classifier=classifier, channel_layout=channel_layout,
+                pixel_ratio=pixel_ratio,
             )
 
             del results, clahe_frame, clahe_rgb, frame
@@ -1387,7 +1353,7 @@ def process_video(video_path, output_path, channel_save_dirs, model, classifier,
             'channel_id': channel_id,
         })
 
-    return pd.DataFrame(tracking_data)
+    return measure_tracks(pd.DataFrame(tracking_data), SCALE_BAR)
 
 
 def resolve_output_paths(video_path):
@@ -1488,7 +1454,8 @@ def print_task_result(result):
             n_pos = qr.get("N_positive", 0)
             n_neg = qr.get("N_negative", 0)
             conc_str = f"{conc:.2f} copies/uL" if isinstance(conc, (int, float)) else "N/A"
-            print(f"  Channel {ch['channel_id']}: {conc_str}, N_pos={n_pos}, N_neg={n_neg}")
+            print(f"  Channel {ch['channel_id']}: {conc_str}, N_pos={n_pos}, N_neg={n_neg}, "
+                  f"N_extrapolated={qr.get('N_extrapolated', 0)}")
     else:
         print(result["message"])
 
@@ -1535,6 +1502,8 @@ def export_concentration_summary(task_results, output_path):
                 "avg_radius_eq(um)": np.nan,
                 "consolidated_path": "",
                 "message": message,
+                "Concentration_Status": "",
+                **dict.fromkeys(VOLUME_SUMMARY_COLUMNS, np.nan),
             })
             continue
 
@@ -1554,6 +1523,8 @@ def export_concentration_summary(task_results, output_path):
                 "avg_radius_eq(um)": qr.get("avg_radius_eq(um)", np.nan),
                 "consolidated_path": ch.get("consolidated_path") or "",
                 "message": message,
+                "Concentration_Status": qr.get("Concentration_Status", ""),
+                **{key: qr.get(key, np.nan) for key in VOLUME_SUMMARY_COLUMNS},
             })
 
     summary_df = pd.DataFrame(summary_rows)

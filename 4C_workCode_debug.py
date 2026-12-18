@@ -17,7 +17,8 @@ import timm
 import torch
 from ultralytics import YOLO
 
-from units.quantification import MAX_PROJECTED_DIAMETER_UM, projected_area_px2
+from units.quantification import image_geometry
+from units.track_statistics import channel_summary, measure_tracks
 
 
 # -----------------------------------------------------------------------------
@@ -74,8 +75,7 @@ CLASS_NAME_MAP = {
     "1": "positive",
 }
 
-SCALE_BAR = 1.72
-MAX_MASK_AREA = projected_area_px2(MAX_PROJECTED_DIAMETER_UM, SCALE_BAR)
+SCALE_BAR = 1.72  # 原视频 µm/px
 CROP_SIZE = 128
 MIN_CIRCULARITY = 0.75
 RUNTIME_DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
@@ -897,28 +897,7 @@ def save_hough_lines_debug_frame(hough_dir, video_name, frame_index, clahe_frame
 
 
 def build_channel_summary(result_df):
-    rows = []
-    for channel_id in range(1, CHANNEL_COUNT + 1):
-        channel_df = result_df[result_df["channel_id"] == channel_id]
-        negative_count = int((channel_df["class"] == 0).sum()) if not channel_df.empty else 0
-        positive_count = int((channel_df["class"] == 1).sum()) if not channel_df.empty else 0
-        total_count = positive_count + negative_count
-        avg_confidence = float(channel_df["confidence"].mean()) if total_count > 0 else np.nan
-        avg_area = float(channel_df["area"].mean()) if total_count > 0 else np.nan
-
-        rows.append(
-            {
-                "channel_id": channel_id,
-                "N_positive": positive_count,
-                "N_negative": negative_count,
-                "N_total": total_count,
-                "Positive_Rate": positive_count / total_count if total_count > 0 else np.nan,
-                "avg_confidence": avg_confidence,
-                "avg_area": avg_area,
-            }
-        )
-
-    return pd.DataFrame(rows)
+    return channel_summary(result_df, SCALE_BAR, CHANNEL_COUNT, "confidence")
 
 
 def save_crop(crop_dir, video_name, frame_index, det_index, channel_id, class_id, confidence, crop):
@@ -932,7 +911,8 @@ def save_crop(crop_dir, video_name, frame_index, det_index, channel_id, class_id
     cv2.imwrite(crop_path, crop)
 
 
-def crop_and_classify_frame(frame, results, classifier, crop_dir, video_name, frame_index, channel_layout):
+def crop_and_classify_frame(frame, results, classifier, crop_dir, video_name, frame_index, channel_layout,
+                            pixel_ratio=(1.0, 1.0)):
     if results[0].masks is None or results[0].boxes is None:
         return []
 
@@ -963,9 +943,11 @@ def crop_and_classify_frame(frame, results, classifier, crop_dir, video_name, fr
             continue
 
         largest_contour = max(contours, key=cv2.contourArea)
+        if pixel_ratio != (1.0, 1.0):
+            largest_contour = largest_contour.astype(np.float32) * np.asarray(pixel_ratio, dtype=np.float32)
         perimeter = cv2.arcLength(largest_contour, True)
         area = cv2.contourArea(largest_contour)
-        if not 0 < area <= MAX_MASK_AREA:
+        if not np.isfinite(area) or area <= 0:
             continue
         circularity = (4 * np.pi * area) / (perimeter ** 2) if perimeter > 0 else 0
         if circularity < MIN_CIRCULARITY:
@@ -1084,7 +1066,9 @@ def process_random_frames(video_path, detection_model, classification_model, rng
                 print(f"  frame {frame_index}: read failed")
                 continue
 
+            source_shape = frame.shape[:2]
             frame = pad_frame(frame)
+            _, pixel_ratio = image_geometry(source_shape, frame.shape[:2])
             start = time.perf_counter()
 
             clahe_frame = apply_clahe(frame, clahe=clahe)
@@ -1121,6 +1105,7 @@ def process_random_frames(video_path, detection_model, classification_model, rng
                 video_name,
                 frame_index,
                 channel_layout,
+                pixel_ratio=pixel_ratio,
             )
 
             elapsed = time.perf_counter() - start
@@ -1217,7 +1202,7 @@ def process_random_frames(video_path, detection_model, classification_model, rng
         cap.release()
 
     timing_df = pd.DataFrame(timing_rows)
-    result_df = pd.DataFrame(rows)
+    result_df = measure_tracks(pd.DataFrame(rows), SCALE_BAR)
     layout_df = pd.DataFrame(layout_rows)
     hough_lines_df = pd.DataFrame(hough_line_rows)
     hough_clusters_df = pd.DataFrame(hough_cluster_rows)
